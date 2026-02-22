@@ -1,0 +1,138 @@
+{
+  "common": {
+    "MODEL_COMPLEXITY": "heavy",
+    "MODEL_PATH": null,
+    "MIN_DETECTION_CONFIDENCE": 0.8,
+    "MIN_TRACKING_CONFIDENCE": 0.8,
+    "MIN_PRESENCE_CONFIDENCE": 0.8,
+    "MIRROR_REFERENCE": false,
+    "NORMALIZE_BY_TORSO": false,
+    "MIN_TORSO_SIZE": 0.01,
+    "KEYPOINTS_MIRROR_SWAP": [
+      [11, 12],
+      [13, 14],
+      [15, 16],
+      [17, 18],
+      [19, 20],
+      [21, 22],
+      [23, 24],
+      [25, 26],
+      [27, 28],
+      [29, 30],
+      [31, 32]
+    ]
+  },
+  "game": {
+    "DEFAULT_DIFFICULTY": "medium",
+    "_DEFAULT_DIFFICULTY_COMMENT": "Selected by default on the setup screen.",
+
+    "MEDIAPIPE_MODEL_COMPLEXITY": 1,
+    "MEDIAPIPE_SMOOTH_LANDMARKS": true,
+    "MEDIAPIPE_MIN_DETECTION_CONFIDENCE": 0.5,
+    "MEDIAPIPE_MIN_TRACKING_CONFIDENCE": 0.7,
+    "HAND_VISIBILITY_THRESHOLD": 0.45,
+
+    "MIRROR_INPUT_DEFAULT": true,
+    "EFFECTS_ENABLED_DEFAULT": false,
+    "DEBUG_ENABLED_DEFAULT": false,
+
+    "MAX_COMBO": 250,
+    "COMBO_INDICATOR_HOLD_SEC": 0.8,
+    "CONTROLS_IDLE_HIDE_SEC": 1.5,
+
+    "NOTE_TRAVEL_TIME_SEC": 1.35,
+    "NOTE_APPROACH_DISTANCE_PX": 340,
+
+    "DEFAULT_LANE_POSITIONS": {
+      "left": { "x": 0.2, "y": 0.74 },
+      "down": { "x": 0.4, "y": 0.74 },
+      "up": { "x": 0.6, "y": 0.74 },
+      "right": { "x": 0.8, "y": 0.74 }
+    },
+    "_DEFAULT_LANE_POSITIONS_COMMENT": "Used before hand calibration; each player can remap by hand.",
+
+    "CALIBRATION_CAPTURE_FRAMES": 22,
+    "CALIBRATION_STEADY_TOLERANCE_NORM": 0.02,
+    "_CALIBRATION_COMMENT": "Frames to hold and movement tolerance while capturing each lane position.",
+
+    "OFF_TARGET_GRACE_SEC": 0.06,
+    "_OFF_TARGET_GRACE_SEC_COMMENT": "Small grace time before penalizing hand contact on non-chart lanes.",
+
+    "TAP_WINDOW_SEC": 0.16,
+    "GREAT_WINDOW_SEC": 0.1,
+    "PERFECT_WINDOW_SEC": 0.05,
+    "HOLD_SUCCESS_RATIO": 0.75,
+    "LANE_HIT_RADIUS_NORM": 0.078,
+    "OFF_TARGET_MISS_COOLDOWN_SEC": 0.32,
+    "SCORE_POINTS_PERFECT": 1000,
+    "SCORE_POINTS_GREAT": 780,
+    "SCORE_POINTS_GOOD": 520,
+    "SCORE_POINTS_HOLD": 1200,
+    "COMBO_BONUS_PER_STEP": 0.04,
+    "_JUDGING_AND_SCORING_COMMENT": "Base values used for medium; difficulty presets override these.",
+
+    "VISUAL_FEEDBACK_SCALE": 1.0,
+    "VISUAL_FEEDBACK_ANIMATION_SEC": 0.72,
+    "VISUAL_COMBO_PULSE_SCALE": 1.1,
+
+    "DIFFICULTY_PRESETS": {
+      "easy": {
+        "TAP_WINDOW_SEC": 0.22,
+        "GREAT_WINDOW_SEC": 0.14,
+        "PERFECT_WINDOW_SEC": 0.07,
+        "HOLD_SUCCESS_RATIO": 0.62,
+        "LANE_HIT_RADIUS_NORM": 0.09,
+        "OFF_TARGET_MISS_COOLDOWN_SEC": 0.45,
+        "SCORE_POINTS_PERFECT": 900,
+        "SCORE_POINTS_GREAT": 700,
+        "SCORE_POINTS_GOOD": 480,
+        "SCORE_POINTS_HOLD": 1100,
+        "COMBO_BONUS_PER_STEP": 0.03,
+        "VISUAL_FEEDBACK_SCALE": 0.9,
+        "VISUAL_FEEDBACK_ANIMATION_SEC": 0.65,
+        "VISUAL_COMBO_PULSE_SCALE": 1.05
+      },
+      "medium": {
+        "TAP_WINDOW_SEC": 0.16,
+        "GREAT_WINDOW_SEC": 0.1,
+        "PERFECT_WINDOW_SEC": 0.05,
+        "HOLD_SUCCESS_RATIO": 0.75,
+        "LANE_HIT_RADIUS_NORM": 0.078,
+        "OFF_TARGET_MISS_COOLDOWN_SEC": 0.32,
+        "SCORE_POINTS_PERFECT": 1000,
+        "SCORE_POINTS_GREAT": 780,
+        "SCORE_POINTS_GOOD": 520,
+        "SCORE_POINTS_HOLD": 1200,
+        "COMBO_BONUS_PER_STEP": 0.04,
+        "VISUAL_FEEDBACK_SCALE": 1.0,
+        "VISUAL_FEEDBACK_ANIMATION_SEC": 0.72,
+        "VISUAL_COMBO_PULSE_SCALE": 1.1
+      },
+      "expert": {
+        "TAP_WINDOW_SEC": 0.11,
+        "GREAT_WINDOW_SEC": 0.075,
+        "PERFECT_WINDOW_SEC": 0.038,
+        "HOLD_SUCCESS_RATIO": 0.86,
+        "LANE_HIT_RADIUS_NORM": 0.065,
+        "OFF_TARGET_MISS_COOLDOWN_SEC": 0.22,
+        "SCORE_POINTS_PERFECT": 1200,
+        "SCORE_POINTS_GREAT": 900,
+        "SCORE_POINTS_GOOD": 560,
+        "SCORE_POINTS_HOLD": 1350,
+        "COMBO_BONUS_PER_STEP": 0.05,
+        "VISUAL_FEEDBACK_SCALE": 1.15,
+        "VISUAL_FEEDBACK_ANIMATION_SEC": 0.9,
+        "VISUAL_COMBO_PULSE_SCALE": 1.14
+      }
+    },
+    "_DIFFICULTY_PRESETS_COMMENT": "Easy is forgiving, Medium is balanced, Expert is strict and faster."
+  },
+  "visualizer": {
+    "SKELETON_COLOR": "#00ff00",
+    "LINE_THICKNESS": 3,
+    "SKELETON_OPACITY": 1.0,
+    "SHOW_CONNECTIONS": true,
+    "SHOW_ANGLES": false,
+    "MIRROR_DEFAULT": true
+  }
+}
