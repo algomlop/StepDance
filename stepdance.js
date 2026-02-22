@@ -188,6 +188,10 @@ let audioObjectUrl = null;
 let playerVideoObjectUrl = null;
 
 let currentHands = [];
+const handGestureState = {
+    leftHand: { score: 0, isClosed: false },
+    rightHand: { score: 0, isClosed: false }
+};
 let touchedLanes = new Set();
 let expectedLanes = new Set();
 
@@ -232,6 +236,21 @@ function clampNumber(value, min, max, fallback) {
     const num = Number(value);
     if (!Number.isFinite(num)) return fallback;
     return Math.max(min, Math.min(max, num));
+}
+
+function applyMirrorTransformToElement(element, mirrored) {
+    if (!element) return;
+    element.style.transform = mirrored ? 'scaleX(-1)' : 'scaleX(1)';
+    element.style.transformOrigin = 'center center';
+}
+
+function applyMirrorVisualState() {
+    const mirrored = !!isMirrorEnabled;
+    applyMirrorTransformToElement(previewVideoEl, mirrored);
+    applyMirrorTransformToElement(playerCanvas, mirrored);
+    applyMirrorTransformToElement(calibrationVideoEl, mirrored);
+    applyMirrorTransformToElement(calibrationCanvas, mirrored);
+    applyMirrorTransformToElement(byId('effectsLayer'), mirrored);
 }
 
 function formatNumberForInput(value, decimals = 2) {
@@ -305,6 +324,10 @@ function getSongTimeSec() {
 
 function resetNoPoseTouches() {
     currentHands = [];
+    handGestureState.leftHand.score = 0;
+    handGestureState.leftHand.isClosed = false;
+    handGestureState.rightHand.score = 0;
+    handGestureState.rightHand.isClosed = false;
     touchedLanes = new Set();
     effectsState.hasInput = false;
 }
@@ -753,42 +776,173 @@ function applyMirror(landmarks) {
     return swapped;
 }
 
-function pickBestLandmark(landmarks, candidates, visibilityThreshold) {
-    let best = null;
-    for (const idx of candidates) {
-        const lm = landmarks[idx];
-        if (!lm) continue;
-        const visibility = Number(lm.visibility ?? 0);
-        if (visibility < visibilityThreshold) continue;
-        if (!best || visibility > (best.visibility ?? 0)) {
-            best = lm;
+function getVisiblePoint(landmarks, index, minVisibility = 0.2) {
+    const lm = landmarks?.[index];
+    if (!lm) return null;
+    const visibility = Number(lm.visibility ?? 1);
+    if (!Number.isFinite(visibility) || visibility < minVisibility) return null;
+    return {
+        x: clamp01(lm.x),
+        y: clamp01(lm.y),
+        visibility
+    };
+}
+
+function computeHandAnchor(landmarks, wristIdx, fingerIdxs, visibilityThreshold) {
+    const wrist = getVisiblePoint(landmarks, wristIdx, visibilityThreshold);
+    if (!wrist) return null;
+
+    const fingers = fingerIdxs
+        .map((idx) => getVisiblePoint(landmarks, idx, 0.12))
+        .filter(Boolean);
+    if (!fingers.length) {
+        return wrist;
+    }
+
+    const mean = fingers.reduce((acc, point) => {
+        acc.x += point.x;
+        acc.y += point.y;
+        return acc;
+    }, { x: 0, y: 0 });
+    mean.x /= fingers.length;
+    mean.y /= fingers.length;
+
+    return {
+        x: clamp01(wrist.x * 0.38 + mean.x * 0.62),
+        y: clamp01(wrist.y * 0.38 + mean.y * 0.62),
+        visibility: wrist.visibility
+    };
+}
+
+function distanceSq2d(a, b) {
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    return dx * dx + dy * dy;
+}
+
+function distance2d(a, b) {
+    return Math.sqrt(distanceSq2d(a, b));
+}
+
+function getBodyScale(landmarks) {
+    const leftShoulder = getVisiblePoint(landmarks, 11, 0.2);
+    const rightShoulder = getVisiblePoint(landmarks, 12, 0.2);
+    if (leftShoulder && rightShoulder) {
+        const shoulderWidth = distance2d(leftShoulder, rightShoulder);
+        if (shoulderWidth >= 0.08) return shoulderWidth;
+    }
+
+    const leftHip = getVisiblePoint(landmarks, 23, 0.2);
+    const rightHip = getVisiblePoint(landmarks, 24, 0.2);
+    if (leftHip && rightHip) {
+        const hipWidth = distance2d(leftHip, rightHip);
+        if (hipWidth >= 0.08) return hipWidth;
+    }
+
+    return 0.28;
+}
+
+function computeHandMetrics(landmarks, side, bodyScale) {
+    const isLeft = side === 'left';
+    const wristIdx = isLeft ? 15 : 16;
+    const fingerIdxs = isLeft ? [17, 19, 21] : [18, 20, 22];
+
+    const wrist = getVisiblePoint(landmarks, wristIdx, 0.2);
+    if (!wrist) return null;
+
+    const fingers = fingerIdxs
+        .map((idx) => getVisiblePoint(landmarks, idx, 0.2))
+        .filter(Boolean);
+    if (fingers.length < 2) return null;
+
+    const scale = Math.max(0.12, Number(bodyScale) || 0.28);
+
+    const wristToFingerMean = fingers.reduce((sum, finger) => sum + distance2d(wrist, finger), 0) / fingers.length;
+
+    let spreadSum = 0;
+    let spreadCount = 0;
+    for (let i = 0; i < fingers.length; i++) {
+        for (let j = i + 1; j < fingers.length; j++) {
+            spreadSum += distance2d(fingers[i], fingers[j]);
+            spreadCount += 1;
         }
     }
-    return best;
+    const spreadMean = spreadCount ? (spreadSum / spreadCount) : 0;
+    const pinch = fingers.length >= 2 ? distance2d(fingers[1], fingers[2]) : 0;
+
+    return {
+        distanceNorm: wristToFingerMean / scale,
+        spreadNorm: spreadMean / scale,
+        pinchNorm: pinch / scale
+    };
+}
+
+function computeClosedScoreFromMetrics(metrics) {
+    const closeDistance = clampNumber(GameConfig?.HAND_CLOSE_DISTANCE_NORM, 0.08, 0.55, 0.22);
+    const openDistance = clampNumber(GameConfig?.HAND_OPEN_DISTANCE_NORM, closeDistance + 0.03, 0.8, 0.3);
+    const closeSpread = clampNumber(GameConfig?.HAND_CLOSE_SPREAD_NORM, 0.03, 0.45, 0.1);
+    const openSpread = clampNumber(GameConfig?.HAND_OPEN_SPREAD_NORM, closeSpread + 0.03, 0.65, 0.16);
+    const closePinch = clampNumber(GameConfig?.HAND_CLOSE_PINCH_NORM, 0.02, 0.35, 0.08);
+    const openPinch = clampNumber(GameConfig?.HAND_OPEN_PINCH_NORM, closePinch + 0.02, 0.48, 0.12);
+
+    const distanceScore = 1 - clamp01((metrics.distanceNorm - closeDistance) / Math.max(0.001, openDistance - closeDistance));
+    const spreadScore = 1 - clamp01((metrics.spreadNorm - closeSpread) / Math.max(0.001, openSpread - closeSpread));
+    const pinchScore = 1 - clamp01((metrics.pinchNorm - closePinch) / Math.max(0.001, openPinch - closePinch));
+    return clamp01(distanceScore * 0.45 + spreadScore * 0.35 + pinchScore * 0.2);
+}
+
+function classifyClosedHand(handId, metrics) {
+    const state = handGestureState[handId];
+    if (!state) return false;
+
+    if (!metrics) {
+        state.score *= 0.84;
+    } else {
+        const instantScore = computeClosedScoreFromMetrics(metrics);
+        const smoothing = state.isClosed ? 0.24 : 0.34;
+        state.score = state.score * (1 - smoothing) + instantScore * smoothing;
+    }
+
+    if (state.isClosed) {
+        if (state.score < 0.42) {
+            state.isClosed = false;
+        }
+    } else if (state.score > 0.62) {
+        state.isClosed = true;
+    }
+
+    return state.isClosed;
 }
 
 function extractHands(landmarks) {
     if (!landmarks || !landmarks.length) return [];
 
     const visibilityThreshold = clampNumber(GameConfig?.HAND_VISIBILITY_THRESHOLD, 0, 1, 0.45);
-    const left = pickBestLandmark(landmarks, [15, 17, 19, 21], visibilityThreshold);
-    const right = pickBestLandmark(landmarks, [16, 18, 20, 22], visibilityThreshold);
+    const left = computeHandAnchor(landmarks, 15, [17, 19, 21], visibilityThreshold);
+    const right = computeHandAnchor(landmarks, 16, [18, 20, 22], visibilityThreshold);
+    const bodyScale = getBodyScale(landmarks);
+    const leftMetrics = computeHandMetrics(landmarks, 'left', bodyScale);
+    const rightMetrics = computeHandMetrics(landmarks, 'right', bodyScale);
+    const leftClosed = classifyClosedHand('leftHand', leftMetrics);
+    const rightClosed = classifyClosedHand('rightHand', rightMetrics);
     const hands = [];
 
     if (left) {
         hands.push({
             id: 'leftHand',
-            x: clamp01(left.x),
-            y: clamp01(left.y),
-            visibility: left.visibility ?? 1
+            x: left.x,
+            y: left.y,
+            visibility: left.visibility ?? 1,
+            isClosed: leftClosed
         });
     }
     if (right) {
         hands.push({
             id: 'rightHand',
-            x: clamp01(right.x),
-            y: clamp01(right.y),
-            visibility: right.visibility ?? 1
+            x: right.x,
+            y: right.y,
+            visibility: right.visibility ?? 1,
+            isClosed: rightClosed
         });
     }
 
@@ -935,6 +1089,17 @@ async function setupInputSource() {
     previewVideoEl.muted = true;
     previewVideoEl.playsInline = true;
     previewVideoEl.loop = false;
+    previewVideoEl.onloadedmetadata = () => {
+        resizeGameCanvas();
+        applyMirrorVisualState();
+    };
+    if (calibrationVideoEl) {
+        calibrationVideoEl.onloadedmetadata = () => {
+            resizeCalibrationCanvas();
+            applyMirrorVisualState();
+            drawCalibrationOverlay(currentHands);
+        };
+    }
 
     if (inputMode === 'webcam') {
         camera = new Camera(previewVideoEl, {
@@ -973,18 +1138,29 @@ async function setupInputSource() {
 
         startVideoPoseLoop(previewVideoEl);
     }
+
+    applyMirrorVisualState();
+    resizeGameCanvas();
+    resizeCalibrationCanvas();
+    if (!isCalibrated) {
+        drawCalibrationOverlay(currentHands);
+    }
 }
 
 function onPoseResults(results) {
-    let landmarks = results?.poseLandmarks || null;
-    if (landmarks && isMirrorEnabled) {
-        landmarks = applyMirror(landmarks);
-    }
+    const landmarks = results?.poseLandmarks || null;
 
     if (!landmarks || !landmarks.length) {
         currentHands = [];
+        handGestureState.leftHand.score = 0;
+        handGestureState.leftHand.isClosed = false;
+        handGestureState.rightHand.score = 0;
+        handGestureState.rightHand.isClosed = false;
         touchedLanes = new Set();
         effectsState.hasInput = false;
+        if (!isCalibrated) {
+            handleCalibrationFrame([]);
+        }
         return;
     }
 
@@ -999,11 +1175,14 @@ function onPoseResults(results) {
 
 function resetCalibrationState() {
     calibrationState = {
-        laneIndex: 0,
-        holdFrames: 0,
-        accumX: 0,
-        accumY: 0,
-        lastPoint: null
+        dragLaneByHand: {
+            leftHand: null,
+            rightHand: null
+        },
+        pairClose: false,
+        pairDistanceNorm: null,
+        didMoveAnyLane: false,
+        finishCloseFrames: 0
     };
 }
 
@@ -1017,12 +1196,50 @@ function setCalibrationProgress(percent) {
     if (progressEl) progressEl.style.width = `${clamp01(percent / 100) * 100}%`;
 }
 
-function getCalibrationCaptureFrames() {
-    return Math.max(8, Math.round(Number(GameConfig?.CALIBRATION_CAPTURE_FRAMES ?? 22)));
+function getCalibrationFinishCloseFrames() {
+    return Math.max(4, Math.round(Number(GameConfig?.CALIBRATION_FINISH_CLOSE_FRAMES ?? 10)));
 }
 
-function getCalibrationSteadyToleranceNorm() {
-    return clampNumber(GameConfig?.CALIBRATION_STEADY_TOLERANCE_NORM, 0.002, 0.08, 0.02);
+function getCalibrationGrabRadiusNorm() {
+    return clampNumber(GameConfig?.CALIBRATION_GRAB_RADIUS_NORM, 0.025, 0.22, 0.09);
+}
+
+function getCalibrationPairGrabDistanceNorm() {
+    return clampNumber(GameConfig?.CALIBRATION_PAIR_GRAB_DISTANCE_NORM, 0.04, 0.5, 0.14);
+}
+
+function getCalibrationPairReleaseDistanceNorm() {
+    const grab = getCalibrationPairGrabDistanceNorm();
+    return clampNumber(GameConfig?.CALIBRATION_PAIR_RELEASE_DISTANCE_NORM, grab + 0.01, 0.7, 0.2);
+}
+
+function getCalibrationPairDistanceNorm(leftHand, rightHand) {
+    if (!leftHand || !rightHand) return null;
+    const dx = leftHand.x - rightHand.x;
+    const dy = leftHand.y - rightHand.y;
+    return Math.sqrt(dx * dx + dy * dy);
+}
+
+function getCalibrationLaneDistanceSq(hand, laneId) {
+    const target = lanePositions[laneId];
+    if (!target || !hand) return Infinity;
+    const dx = hand.x - target.x;
+    const dy = hand.y - target.y;
+    return dx * dx + dy * dy;
+}
+
+function findNearestAvailableLaneForHand(hand, occupiedLanes, maxDistanceSq) {
+    let bestLaneId = null;
+    let bestDistSq = Infinity;
+    for (const laneId of LANE_IDS) {
+        if (occupiedLanes?.has(laneId)) continue;
+        const distSq = getCalibrationLaneDistanceSq(hand, laneId);
+        if (distSq <= maxDistanceSq && distSq < bestDistSq) {
+            bestDistSq = distSq;
+            bestLaneId = laneId;
+        }
+    }
+    return bestLaneId;
 }
 
 function startCalibration() {
@@ -1051,8 +1268,15 @@ function startCalibration() {
     }
 
     setCalibrationProgress(0);
-    setCalibrationStatus('Move your hand to LEFT lane position and hold it steady...');
+    setCalibrationStatus('Bring both hands together to grab arrows. Separate both hands to release.');
     byId('calibrationScreen')?.classList.add('active');
+    resizeCalibrationCanvas();
+    applyMirrorVisualState();
+    drawCalibrationOverlay(currentHands);
+    requestAnimationFrame(() => {
+        resizeCalibrationCanvas();
+        drawCalibrationOverlay(currentHands);
+    });
     syncEffectsState();
 }
 
@@ -1083,72 +1307,116 @@ function handleCalibrationFrame(hands) {
     if (!calibrationState) return;
     if (!calibrationCanvas || !calibrationCtx) return;
 
-    drawCalibrationOverlay(hands);
+    const safeHands = Array.isArray(hands) ? hands : [];
+    const handsById = new Map(safeHands.map((hand) => [hand.id, hand]));
+    const grabRadiusNorm = getCalibrationGrabRadiusNorm();
+    const grabRadiusSq = grabRadiusNorm * grabRadiusNorm;
+    const leftHand = handsById.get('leftHand') || null;
+    const rightHand = handsById.get('rightHand') || null;
+    const hasTwoHands = !!leftHand && !!rightHand;
+    const pairGrabDistance = getCalibrationPairGrabDistanceNorm();
+    const pairReleaseDistance = getCalibrationPairReleaseDistanceNorm();
 
-    const totalLanes = LANE_IDS.length;
-    const laneIndex = calibrationState.laneIndex;
-    if (laneIndex >= totalLanes) return;
+    if (!hasTwoHands) {
+        calibrationState.pairClose = false;
+        calibrationState.pairDistanceNorm = null;
+        calibrationState.dragLaneByHand.leftHand = null;
+        calibrationState.dragLaneByHand.rightHand = null;
+    } else {
+        const pairDistance = getCalibrationPairDistanceNorm(leftHand, rightHand);
+        if (Number.isFinite(pairDistance)) {
+            if (!Number.isFinite(calibrationState.pairDistanceNorm)) {
+                calibrationState.pairDistanceNorm = pairDistance;
+            } else {
+                const smooth = 0.3;
+                calibrationState.pairDistanceNorm =
+                    calibrationState.pairDistanceNorm * (1 - smooth) + pairDistance * smooth;
+            }
 
-    const currentLaneId = LANE_IDS[laneIndex];
-    const captureFrames = getCalibrationCaptureFrames();
-    const steadyTolerance = getCalibrationSteadyToleranceNorm();
-
-    const primaryHand = hands && hands.length
-        ? hands.reduce((best, hand) => (hand.visibility > (best?.visibility ?? -1) ? hand : best), null)
-        : null;
-
-    if (!primaryHand) {
-        calibrationState.holdFrames = 0;
-        calibrationState.accumX = 0;
-        calibrationState.accumY = 0;
-        calibrationState.lastPoint = null;
-        const overall = (laneIndex / totalLanes) * 100;
-        setCalibrationProgress(overall);
-        setCalibrationStatus(`Place a hand on ${currentLaneId.toUpperCase()} position and hold steady...`);
-        return;
-    }
-
-    if (calibrationState.lastPoint) {
-        const dx = primaryHand.x - calibrationState.lastPoint.x;
-        const dy = primaryHand.y - calibrationState.lastPoint.y;
-        if ((dx * dx + dy * dy) > (steadyTolerance * steadyTolerance)) {
-            calibrationState.holdFrames = 0;
-            calibrationState.accumX = 0;
-            calibrationState.accumY = 0;
+            if (calibrationState.pairClose) {
+                if (calibrationState.pairDistanceNorm >= pairReleaseDistance) {
+                    calibrationState.pairClose = false;
+                }
+            } else if (calibrationState.pairDistanceNorm <= pairGrabDistance) {
+                calibrationState.pairClose = true;
+            }
         }
     }
 
-    calibrationState.holdFrames += 1;
-    calibrationState.accumX += primaryHand.x;
-    calibrationState.accumY += primaryHand.y;
-    calibrationState.lastPoint = { x: primaryHand.x, y: primaryHand.y };
+    if (!calibrationState.pairClose) {
+        calibrationState.dragLaneByHand.leftHand = null;
+        calibrationState.dragLaneByHand.rightHand = null;
+    } else {
+        const occupiedLanes = new Set(Object.values(calibrationState.dragLaneByHand).filter(Boolean));
+        for (const hand of safeHands) {
+            if (hand.id !== 'leftHand' && hand.id !== 'rightHand') continue;
 
-    const laneProgress = clamp01(calibrationState.holdFrames / captureFrames);
-    const overallProgress = ((laneIndex + laneProgress) / totalLanes) * 100;
-    setCalibrationProgress(overallProgress);
-    setCalibrationStatus(
-        `Capturing ${currentLaneId.toUpperCase()}... (${Math.min(calibrationState.holdFrames, captureFrames)}/${captureFrames})`
-    );
+            const grabbedLane = calibrationState.dragLaneByHand[hand.id];
+            if (grabbedLane) {
+                lanePositions[grabbedLane] = {
+                    x: clamp01(hand.x),
+                    y: clamp01(hand.y)
+                };
+                calibrationState.didMoveAnyLane = true;
+                continue;
+            }
 
-    if (calibrationState.holdFrames < captureFrames) return;
+            const laneToGrab = findNearestAvailableLaneForHand(hand, occupiedLanes, grabRadiusSq);
+            if (!laneToGrab) continue;
+            calibrationState.dragLaneByHand[hand.id] = laneToGrab;
+            occupiedLanes.add(laneToGrab);
+            lanePositions[laneToGrab] = {
+                x: clamp01(hand.x),
+                y: clamp01(hand.y)
+            };
+            calibrationState.didMoveAnyLane = true;
+        }
+    }
 
-    const avgX = clamp01(calibrationState.accumX / calibrationState.holdFrames);
-    const avgY = clamp01(calibrationState.accumY / calibrationState.holdFrames);
-    lanePositions[currentLaneId] = { x: avgX, y: avgY };
+    drawCalibrationOverlay(safeHands);
 
-    calibrationState.laneIndex += 1;
-    calibrationState.holdFrames = 0;
-    calibrationState.accumX = 0;
-    calibrationState.accumY = 0;
-    calibrationState.lastPoint = null;
+    const finishCloseFrames = getCalibrationFinishCloseFrames();
+    const grabbedLanes = Object.values(calibrationState.dragLaneByHand).filter(Boolean);
+    const canFinish =
+        hasTwoHands &&
+        calibrationState.pairClose &&
+        grabbedLanes.length === 0 &&
+        calibrationState.didMoveAnyLane;
 
-    if (calibrationState.laneIndex >= totalLanes) {
+    if (canFinish) {
+        calibrationState.finishCloseFrames += 1;
+    } else {
+        calibrationState.finishCloseFrames = 0;
+    }
+
+    const finishProgress = (calibrationState.finishCloseFrames / Math.max(1, finishCloseFrames)) * 100;
+    setCalibrationProgress(finishProgress);
+
+    if (canFinish) {
+        setCalibrationStatus(
+            `Hands together away from arrows... (${Math.min(calibrationState.finishCloseFrames, finishCloseFrames)}/${finishCloseFrames})`
+        );
+    } else {
+        if (!hasTwoHands) {
+            setCalibrationStatus('Show BOTH hands. Bring them together to grab arrows; separate to release.');
+        } else if (calibrationState.pairClose && grabbedLanes.length) {
+            const names = grabbedLanes.map((laneId) => laneId.toUpperCase()).join(' + ');
+            setCalibrationStatus(`Moving ${names}. Separate both hands to release arrows.`);
+        } else if (calibrationState.pairClose && !grabbedLanes.length) {
+            if (calibrationState.didMoveAnyLane) {
+                setCalibrationStatus('Hands together. Hold here to finish, or move over an arrow to keep adjusting.');
+            } else {
+                setCalibrationStatus('Hands together. Move either hand over an arrow to grab and reposition it.');
+            }
+        } else {
+            setCalibrationStatus('Bring both hands together to grab arrows. Separate both hands to release.');
+        }
+    }
+
+    if (calibrationState.finishCloseFrames >= finishCloseFrames) {
         setCalibrationProgress(100);
         setCalibrationStatus('Calibration complete.');
         finishCalibration();
-    } else {
-        const nextLane = LANE_IDS[calibrationState.laneIndex];
-        setCalibrationStatus(`Move hand to ${nextLane.toUpperCase()} and hold steady...`);
     }
 }
 
@@ -1158,8 +1426,11 @@ function drawCalibrationOverlay(hands) {
     const width = calibrationCanvas.width;
     const height = calibrationCanvas.height;
     calibrationCtx.clearRect(0, 0, width, height);
-
-    const activeLaneIndex = calibrationState ? calibrationState.laneIndex : -1;
+    const grabbedLanes = new Set(
+        calibrationState && calibrationState.dragLaneByHand
+            ? Object.values(calibrationState.dragLaneByHand).filter(Boolean)
+            : []
+    );
 
     for (let i = 0; i < LANE_META.length; i++) {
         const lane = LANE_META[i];
@@ -1169,8 +1440,8 @@ function drawCalibrationOverlay(hands) {
         const x = point.x * width;
         const y = point.y * height;
         const radius = Math.max(12, Math.min(width, height) * 0.045);
-        const isActive = i === activeLaneIndex;
-        const alpha = isActive ? 1 : 0.55;
+        const isActive = grabbedLanes.has(lane.id);
+        const alpha = isActive ? 1 : 0.72;
 
         calibrationCtx.globalAlpha = alpha;
         calibrationCtx.strokeStyle = lane.color;
@@ -1193,12 +1464,19 @@ function drawCalibrationOverlay(hands) {
         for (const hand of hands) {
             const x = hand.x * width;
             const y = hand.y * height;
-            calibrationCtx.fillStyle = '#ffffff';
+            const grabbedLane = calibrationState?.dragLaneByHand?.[hand.id] || null;
+            const color = grabbedLane
+                ? '#ffd86c'
+                : (calibrationState?.pairClose ? '#7ee7ff' : '#ffffff');
+            calibrationCtx.fillStyle = color;
+            calibrationCtx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+            calibrationCtx.lineWidth = 2;
             calibrationCtx.shadowBlur = 14;
-            calibrationCtx.shadowColor = '#ffffff';
+            calibrationCtx.shadowColor = color;
             calibrationCtx.beginPath();
-            calibrationCtx.arc(x, y, 10, 0, Math.PI * 2);
+            calibrationCtx.arc(x, y, grabbedLane ? 12 : 10, 0, Math.PI * 2);
             calibrationCtx.fill();
+            calibrationCtx.stroke();
             calibrationCtx.shadowBlur = 0;
         }
     }
@@ -1502,6 +1780,50 @@ function getNoteY(noteTimeSec, receptorY, nowSec, travelSec, approachDistancePx)
     return receptorY + progress * approachDistancePx;
 }
 
+function getLaneRealtimeStatus(laneId) {
+    if (!isPlaying) return 'neutral';
+    const isTouched = touchedLanes.has(laneId);
+    const isExpected = expectedLanes.has(laneId);
+    if (isExpected && isTouched) return 'success';
+    if (isExpected || isTouched) return 'miss';
+    return 'neutral';
+}
+
+function getHandLaneContactStatus(hand) {
+    if (!hand) return 'neutral';
+    const hitRadius = clampNumber(GameConfig?.LANE_HIT_RADIUS_NORM, 0.03, 0.2, 0.078);
+    const hitRadiusSq = hitRadius * hitRadius;
+
+    let touchingExpected = false;
+    let touchingAny = false;
+
+    for (const laneId of LANE_IDS) {
+        const lanePos = lanePositions[laneId];
+        if (!lanePos) continue;
+        const dx = hand.x - lanePos.x;
+        const dy = hand.y - lanePos.y;
+        const inside = (dx * dx + dy * dy) <= hitRadiusSq;
+        if (!inside) continue;
+
+        touchingAny = true;
+        if (expectedLanes.has(laneId)) {
+            touchingExpected = true;
+            break;
+        }
+    }
+
+    if (!isPlaying) return 'neutral';
+    if (touchingExpected) return 'success';
+    if (touchingAny) return 'miss';
+    return 'neutral';
+}
+
+function getStatusColor(status) {
+    if (status === 'success') return '#2cff85';
+    if (status === 'miss') return '#ff4f6f';
+    return '#ffffff';
+}
+
 function drawLanesAndHands() {
     if (!playerCtx || !playerCanvas) return;
     const width = playerCanvas.width;
@@ -1515,17 +1837,19 @@ function drawLanesAndHands() {
         const y = pos.y * height;
         const isTouched = touchedLanes.has(lane.id);
         const isExpected = expectedLanes.has(lane.id);
-        const alpha = isExpected ? 1 : 0.75;
-        const glow = isTouched ? 0.2 : 0;
+        const laneStatus = getLaneRealtimeStatus(lane.id);
+        const laneColor = laneStatus === 'neutral' ? lane.color : getStatusColor(laneStatus);
+        const alpha = isExpected || laneStatus !== 'neutral' ? 1 : 0.75;
+        const glow = laneStatus === 'success' ? 0.24 : (isTouched ? 0.16 : 0);
 
         playerCtx.save();
-        playerCtx.shadowColor = lane.color;
-        playerCtx.shadowBlur = isExpected ? 24 : (isTouched ? 16 : 0);
+        playerCtx.shadowColor = laneColor;
+        playerCtx.shadowBlur = laneStatus === 'success' ? 28 : (laneStatus === 'miss' ? 22 : (isExpected ? 24 : (isTouched ? 16 : 0)));
         drawArrowGlyph(playerCtx, x, y, lane.id, baseRadius, {
             alpha,
-            color: lane.color,
+            color: laneColor,
             fillColor: `rgba(0, 0, 0, ${0.32 - glow})`,
-            lineWidth: isExpected ? 4 : 3
+            lineWidth: laneStatus !== 'neutral' ? 5 : (isExpected ? 4 : 3)
         });
         playerCtx.restore();
     }
@@ -1534,14 +1858,17 @@ function drawLanesAndHands() {
         for (const hand of currentHands) {
             const x = hand.x * width;
             const y = hand.y * height;
+            const handStatus = getHandLaneContactStatus(hand);
+            const handColor = getStatusColor(handStatus);
+
             playerCtx.save();
-            playerCtx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+            playerCtx.fillStyle = handColor;
             playerCtx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
             playerCtx.lineWidth = 2;
             playerCtx.shadowBlur = 10;
-            playerCtx.shadowColor = '#ffffff';
+            playerCtx.shadowColor = handColor;
             playerCtx.beginPath();
-            playerCtx.arc(x, y, 8, 0, Math.PI * 2);
+            playerCtx.arc(x, y, handStatus === 'neutral' ? 8 : 10, 0, Math.PI * 2);
             playerCtx.fill();
             playerCtx.stroke();
             playerCtx.restore();
@@ -1738,6 +2065,8 @@ function resizeGameCanvas() {
     playerCanvas.height = videoHeight;
     playerCanvas.style.width = `${renderWidth}px`;
     playerCanvas.style.height = `${renderHeight}px`;
+    playerCanvas.style.left = '0px';
+    playerCanvas.style.top = '0px';
 
     previewVideoEl.style.width = `${renderWidth}px`;
     previewVideoEl.style.height = `${renderHeight}px`;
@@ -1755,6 +2084,8 @@ function resizeGameCanvas() {
     if (window.stepDanceResizeEffects) {
         window.stepDanceResizeEffects(renderWidth, renderHeight);
     }
+
+    applyMirrorVisualState();
 }
 
 function resizeCalibrationCanvas() {
@@ -1793,6 +2124,8 @@ function resizeCalibrationCanvas() {
 
     calibrationVideoEl.style.width = `${renderWidth}px`;
     calibrationVideoEl.style.height = `${renderHeight}px`;
+
+    applyMirrorVisualState();
 }
 
 function setGameControlsDisabled(disabled) {
@@ -2100,6 +2433,10 @@ function bindUIEvents() {
         const toggle = byId('mirrorToggle');
         isMirrorEnabled = !isMirrorEnabled;
         toggle?.classList.toggle('active', isMirrorEnabled);
+        applyMirrorVisualState();
+        if (!isCalibrated) {
+            drawCalibrationOverlay(currentHands);
+        }
     });
 
     byId('enable-effectsToggle')?.addEventListener('click', () => {
@@ -2119,6 +2456,10 @@ function bindUIEvents() {
     window.addEventListener('resize', () => {
         resizeGameCanvas();
         resizeCalibrationCanvas();
+        applyMirrorVisualState();
+        if (!isCalibrated) {
+            drawCalibrationOverlay(currentHands);
+        }
     });
 }
 
@@ -2144,6 +2485,7 @@ function initializeApp() {
 
             applyDifficultyPresetToGameConfig(selectedDifficultyKey, { syncSelect: true, syncInputs: true });
             lanePositions = copyLanePositions(config.DEFAULT_LANE_POSITIONS || getDefaultLanePositions());
+            applyMirrorVisualState();
             syncEffectsState();
             updateUI();
         })

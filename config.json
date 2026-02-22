@@ -31,6 +31,13 @@
     "MEDIAPIPE_MIN_DETECTION_CONFIDENCE": 0.5,
     "MEDIAPIPE_MIN_TRACKING_CONFIDENCE": 0.7,
     "HAND_VISIBILITY_THRESHOLD": 0.45,
+    "HAND_CLOSE_DISTANCE_NORM": 0.22,
+    "HAND_OPEN_DISTANCE_NORM": 0.3,
+    "HAND_CLOSE_SPREAD_NORM": 0.1,
+    "HAND_OPEN_SPREAD_NORM": 0.16,
+    "HAND_CLOSE_PINCH_NORM": 0.08,
+    "HAND_OPEN_PINCH_NORM": 0.12,
+    "_HAND_GESTURE_COMMENT": "Closed/open thresholds from wrist-to-finger distance, finger spread, and index-thumb pinch; open values should be larger than close values.",
 
     "MIRROR_INPUT_DEFAULT": true,
     "EFFECTS_ENABLED_DEFAULT": false,
@@ -53,7 +60,12 @@
 
     "CALIBRATION_CAPTURE_FRAMES": 22,
     "CALIBRATION_STEADY_TOLERANCE_NORM": 0.02,
-    "_CALIBRATION_COMMENT": "Frames to hold and movement tolerance while capturing each lane position.",
+    "_CALIBRATION_COMMENT": "Legacy hold-to-capture settings kept for compatibility.",
+    "CALIBRATION_FINISH_CLOSE_FRAMES": 10,
+    "CALIBRATION_GRAB_RADIUS_NORM": 0.09,
+    "CALIBRATION_PAIR_GRAB_DISTANCE_NORM": 0.14,
+    "CALIBRATION_PAIR_RELEASE_DISTANCE_NORM": 0.2,
+    "_CALIBRATION_GESTURE_COMMENT": "Bring both hands together (pair distance below grab threshold) to move arrows, separate above release threshold to release; hold hands together away from arrows to finish.",
 
     "OFF_TARGET_GRACE_SEC": 0.06,
     "_OFF_TARGET_GRACE_SEC_COMMENT": "Small grace time before penalizing hand contact on non-chart lanes.",

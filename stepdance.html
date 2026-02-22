@@ -294,6 +294,8 @@
 
         canvas {
             position: absolute;
+            top: 0;
+            left: 0;
             display: block;
             pointer-events: none;
             z-index: 2;
@@ -1220,7 +1222,7 @@
 
         <div id="calibrationScreen" class="calibration-screen">
             <div class="calibration-content">
-                <h2>Calibration: Move the 4 Receptors with Your Hands</h2>
+                <h2>Calibration: Hands Together to Move, Separate to Release</h2>
 
                 <div class="calibration-preview">
                     <video id="calibrationVideo" class="calibration-video" loop muted></video>
@@ -1236,7 +1238,7 @@
                     </div>
                     <div class="calibration-hint">
                         <div class="status-text" id="calibrationStatus">
-                            Place your hand where the LEFT receptor should be...
+                            Bring both hands together to grab arrows. Separate both hands to release.
                         </div>
                     </div>
                     <button class="btn-secondary" id="skipCalibrationBtn" >
