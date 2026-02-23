@@ -14,6 +14,7 @@ const LANE_META = [
     { id: 'right', label: 'Right', icon: '\u2192', color: '#ff83d0' }
 ];
 const LANE_IDS = LANE_META.map((lane) => lane.id);
+const LANE_META_BY_ID = Object.fromEntries(LANE_META.map((lane) => [lane.id, lane]));
 
 const BUILT_IN_SONGS = [
     {
@@ -165,7 +166,14 @@ let initialDifficultyPresets = copyDifficultyPresetMap(difficultyPresets);
 let selectedDifficultyKey = DEFAULT_DIFFICULTY_KEY;
 let isSyncingDifficultyInputs = false;
 
-let pose = null;
+const DEFAULT_MEDIAPIPE_TASKS_WASM_BASE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.32/wasm';
+const DEFAULT_MEDIAPIPE_POSE_LITE_MODEL_ASSET_PATH = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const DEFAULT_MEDIAPIPE_TASKS_VISION_BUNDLE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.32/vision_bundle.mjs';
+
+let poseLandmarker = null;
+let poseTaskVision = null;
+let poseDelegate = null;
+let visionTasksModulePromise = null;
 let camera = null;
 let poseFrameRequestId = null;
 let inputMode = 'webcam';
@@ -194,6 +202,7 @@ const handGestureState = {
 };
 let touchedLanes = new Set();
 let expectedLanes = new Set();
+const consumedLanesScratch = new Set();
 
 let lanePositions = getDefaultLanePositions();
 let calibrationState = null;
@@ -290,7 +299,7 @@ function encodePath(path) {
 }
 
 function getLaneMeta(laneId) {
-    return LANE_META.find((lane) => lane.id === laneId) || LANE_META[0];
+    return LANE_META_BY_ID[laneId] || LANE_META[0];
 }
 
 function getDefaultLanePositions() {
@@ -328,7 +337,7 @@ function resetNoPoseTouches() {
     handGestureState.leftHand.isClosed = false;
     handGestureState.rightHand.score = 0;
     handGestureState.rightHand.isClosed = false;
-    touchedLanes = new Set();
+    touchedLanes.clear();
     effectsState.hasInput = false;
 }
 
@@ -633,6 +642,7 @@ function updateComboIndicator() {
 function buildRuntimeChart(parsedChartData) {
     const taps = parsedChartData.tapNotes.map((note) => ({
         lane: note.lane,
+        color: getLaneMeta(note.lane).color,
         beat: note.beat,
         time: note.time,
         judged: false,
@@ -642,6 +652,7 @@ function buildRuntimeChart(parsedChartData) {
 
     const holds = parsedChartData.holdNotes.map((note) => ({
         lane: note.lane,
+        color: getLaneMeta(note.lane).color,
         startBeat: note.startBeat,
         endBeat: note.endBeat,
         startTime: note.startTime,
@@ -658,7 +669,11 @@ function buildRuntimeChart(parsedChartData) {
         taps,
         holds,
         totalUnits: taps.length + holds.length,
-        judgedUnits: 0
+        judgedUnits: 0,
+        tapJudgeStartIndex: 0,
+        holdJudgeStartIndex: 0,
+        tapDrawStartIndex: 0,
+        holdDrawStartIndex: 0
     };
 }
 
@@ -675,7 +690,7 @@ function resetRunState() {
     lastStatsUpdateTimeSec = null;
     comboIndicatorDisplayValue = 0;
     comboIndicatorVisibleUntilMs = 0;
-    expectedLanes = new Set();
+    expectedLanes.clear();
 
     if (currentChartData) {
         runtimeChart = buildRuntimeChart(currentChartData);
@@ -868,7 +883,9 @@ function computeHandMetrics(landmarks, side, bodyScale) {
         }
     }
     const spreadMean = spreadCount ? (spreadSum / spreadCount) : 0;
-    const pinch = fingers.length >= 2 ? distance2d(fingers[1], fingers[2]) : 0;
+    const pinch = fingers.length >= 3
+        ? distance2d(fingers[1], fingers[2])
+        : distance2d(fingers[0], fingers[1]);
 
     return {
         distanceNorm: wristToFingerMean / scale,
@@ -949,8 +966,9 @@ function extractHands(landmarks) {
     return hands;
 }
 
-function computeTouchedLanes(hands) {
-    const touched = new Set();
+function computeTouchedLanes(hands, targetSet = null) {
+    const touched = targetSet || new Set();
+    touched.clear();
     if (!hands || !hands.length) return touched;
 
     const hitRadius = clampNumber(GameConfig?.LANE_HIT_RADIUS_NORM, 0.03, 0.2, 0.078);
@@ -979,14 +997,15 @@ function updateEffectsInputFromHands(hands) {
         return;
     }
 
-    const sum = hands.reduce((acc, hand) => {
-        acc.x += hand.x;
-        acc.y += hand.y;
-        return acc;
-    }, { x: 0, y: 0 });
+    let sumX = 0;
+    let sumY = 0;
+    for (const hand of hands) {
+        sumX += hand.x;
+        sumY += hand.y;
+    }
 
-    const x = clamp01(sum.x / hands.length);
-    const y = clamp01(sum.y / hands.length);
+    const x = clamp01(sumX / hands.length);
+    const y = clamp01(sumY / hands.length);
     const smooth = 0.35;
 
     if (effectsState.hasInput) {
@@ -1015,23 +1034,90 @@ function syncEffectsState() {
     if (layer) {
         layer.classList.toggle('active', !!effectsEnabled);
     }
+
+    if (effectsState.enabled && typeof window.stepDanceWakeEffectsLoop === 'function') {
+        window.stepDanceWakeEffectsLoop();
+    }
 }
 
 async function setupPoseEngine() {
-    if (pose) return;
+    if (poseLandmarker) return;
 
-    pose = new Pose({
-        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`
+    const isVisionTasksApi = (candidate) => !!candidate?.FilesetResolver && !!candidate?.PoseLandmarker;
+    const getVisionTasksApi = async () => {
+        if (isVisionTasksApi(window.vision)) return window.vision;
+        if (isVisionTasksApi(window.MediaPipeTasksVision)) return window.MediaPipeTasksVision;
+
+        if (!visionTasksModulePromise) {
+            const visionBundleUrl = String(
+                GameConfig?.MEDIAPIPE_TASKS_VISION_BUNDLE_URL || DEFAULT_MEDIAPIPE_TASKS_VISION_BUNDLE_URL
+            );
+            visionTasksModulePromise = import(visionBundleUrl);
+        }
+
+        let moduleApi = null;
+        try {
+            moduleApi = await visionTasksModulePromise;
+        } catch (error) {
+            throw new Error(`Failed to load MediaPipe Tasks Vision bundle: ${error?.message || error}`);
+        }
+
+        if (isVisionTasksApi(moduleApi)) return moduleApi;
+        if (isVisionTasksApi(moduleApi?.default)) return moduleApi.default;
+        if (isVisionTasksApi(window.vision)) return window.vision;
+        if (isVisionTasksApi(window.MediaPipeTasksVision)) return window.MediaPipeTasksVision;
+
+        throw new Error('MediaPipe Tasks Vision loaded but API was not found. Expected FilesetResolver and PoseLandmarker.');
+    };
+
+    const visionTasks = await getVisionTasksApi();
+
+    const wasmBaseUrl = String(GameConfig?.MEDIAPIPE_TASKS_WASM_BASE_URL || DEFAULT_MEDIAPIPE_TASKS_WASM_BASE_URL);
+    const modelAssetPath = String(GameConfig?.MEDIAPIPE_POSE_MODEL_ASSET_PATH || DEFAULT_MEDIAPIPE_POSE_LITE_MODEL_ASSET_PATH);
+    const preferredDelegate = String(GameConfig?.MEDIAPIPE_DELEGATE || 'GPU').trim().toUpperCase() === 'CPU' ? 'CPU' : 'GPU';
+    const numPoses = Math.max(1, Math.round(Number(GameConfig?.MEDIAPIPE_NUM_POSES ?? 1)));
+    const minDetectionConfidence = clampNumber(GameConfig?.MEDIAPIPE_MIN_DETECTION_CONFIDENCE, 0, 1, 0.35);
+    const minPresenceConfidence = clampNumber(GameConfig?.MEDIAPIPE_MIN_PRESENCE_CONFIDENCE, 0, 1, minDetectionConfidence);
+    const minTrackingConfidence = clampNumber(GameConfig?.MEDIAPIPE_MIN_TRACKING_CONFIDENCE, 0, 1, 0.35);
+    const outputSegmentationMasks = !!GameConfig?.MEDIAPIPE_OUTPUT_SEGMENTATION_MASKS;
+
+    if (!poseTaskVision) {
+        poseTaskVision = await visionTasks.FilesetResolver.forVisionTasks(wasmBaseUrl);
+    }
+
+    const buildOptions = (delegate) => ({
+        baseOptions: {
+            modelAssetPath,
+            delegate
+        },
+        runningMode: 'VIDEO',
+        numPoses,
+        minPoseDetectionConfidence: minDetectionConfidence,
+        minPosePresenceConfidence: minPresenceConfidence,
+        minTrackingConfidence,
+        outputSegmentationMasks
     });
 
-    pose.setOptions({
-        modelComplexity: Number(GameConfig?.MEDIAPIPE_MODEL_COMPLEXITY ?? 1),
-        smoothLandmarks: !!GameConfig?.MEDIAPIPE_SMOOTH_LANDMARKS,
-        minDetectionConfidence: clampNumber(GameConfig?.MEDIAPIPE_MIN_DETECTION_CONFIDENCE, 0, 1, 0.5),
-        minTrackingConfidence: clampNumber(GameConfig?.MEDIAPIPE_MIN_TRACKING_CONFIDENCE, 0, 1, 0.7)
-    });
+    try {
+        poseLandmarker = await visionTasks.PoseLandmarker.createFromOptions(
+            poseTaskVision,
+            buildOptions(preferredDelegate)
+        );
+        poseDelegate = preferredDelegate;
+    } catch (error) {
+        if (preferredDelegate !== 'GPU') {
+            throw error;
+        }
 
-    pose.onResults(onPoseResults);
+        console.warn('PoseLandmarker GPU delegate unavailable; falling back to CPU.', error);
+        poseLandmarker = await visionTasks.PoseLandmarker.createFromOptions(
+            poseTaskVision,
+            buildOptions('CPU')
+        );
+        poseDelegate = 'CPU';
+    }
+
+    console.info(`PoseLandmarker ready with ${poseDelegate} delegate`);
 }
 
 async function stopInputProcessing() {
@@ -1058,10 +1144,12 @@ async function stopInputProcessing() {
 }
 
 function startVideoPoseLoop(videoEl) {
-    async function tick() {
-        if (!videoEl || !pose) return;
+    function tick() {
+        if (!videoEl || !poseLandmarker) return;
         if (!videoEl.paused && !videoEl.ended && videoEl.readyState >= 2) {
-            await pose.send({ image: videoEl });
+            const result = poseLandmarker.detectForVideo(videoEl, performance.now());
+            const landmarks = result?.landmarks?.[0] || null;
+            onPoseResults({ poseLandmarks: landmarks });
         }
         poseFrameRequestId = requestAnimationFrame(tick);
     }
@@ -1103,9 +1191,11 @@ async function setupInputSource() {
 
     if (inputMode === 'webcam') {
         camera = new Camera(previewVideoEl, {
-            onFrame: async () => {
-                if (pose) {
-                    await pose.send({ image: previewVideoEl });
+            onFrame: () => {
+                if (poseLandmarker && previewVideoEl.readyState >= 2) {
+                    const result = poseLandmarker.detectForVideo(previewVideoEl, performance.now());
+                    const landmarks = result?.landmarks?.[0] || null;
+                    onPoseResults({ poseLandmarks: landmarks });
                 }
             },
             width: 1280,
@@ -1156,7 +1246,7 @@ function onPoseResults(results) {
         handGestureState.leftHand.isClosed = false;
         handGestureState.rightHand.score = 0;
         handGestureState.rightHand.isClosed = false;
-        touchedLanes = new Set();
+        touchedLanes.clear();
         effectsState.hasInput = false;
         if (!isCalibrated) {
             handleCalibrationFrame([]);
@@ -1165,7 +1255,7 @@ function onPoseResults(results) {
     }
 
     currentHands = extractHands(landmarks);
-    touchedLanes = computeTouchedLanes(currentHands);
+    computeTouchedLanes(currentHands, touchedLanes);
     updateEffectsInputFromHands(currentHands);
 
     if (!isCalibrated) {
@@ -1541,6 +1631,31 @@ function countJudgedUnit() {
     runtimeChart.judgedUnits += 1;
 }
 
+function advanceTapJudgementStart(nowSec, tapWindow) {
+    if (!runtimeChart) return;
+    const taps = runtimeChart.taps;
+
+    while (runtimeChart.tapJudgeStartIndex < taps.length) {
+        const tap = taps[runtimeChart.tapJudgeStartIndex];
+
+        if (tap.judged) {
+            runtimeChart.tapJudgeStartIndex += 1;
+            continue;
+        }
+
+        if (nowSec - tap.time > tapWindow) {
+            tap.judged = true;
+            tap.judgement = 'miss';
+            countJudgedUnit();
+            applyJudgement('miss');
+            runtimeChart.tapJudgeStartIndex += 1;
+            continue;
+        }
+
+        break;
+    }
+}
+
 function processTapJudgements(nowSec, consumedLanes) {
     if (!runtimeChart) return;
 
@@ -1548,19 +1663,15 @@ function processTapJudgements(nowSec, consumedLanes) {
     const pointsPerfect = Math.max(0, Math.round(Number(GameConfig?.SCORE_POINTS_PERFECT ?? 1000)));
     const pointsGreat = Math.max(0, Math.round(Number(GameConfig?.SCORE_POINTS_GREAT ?? 780)));
     const pointsGood = Math.max(0, Math.round(Number(GameConfig?.SCORE_POINTS_GOOD ?? 520)));
+    const taps = runtimeChart.taps;
 
-    for (const tap of runtimeChart.taps) {
+    advanceTapJudgementStart(nowSec, tapWindow);
+
+    for (let i = runtimeChart.tapJudgeStartIndex; i < taps.length; i++) {
+        const tap = taps[i];
         if (tap.judged) continue;
 
         const delta = nowSec - tap.time;
-        if (delta > tapWindow) {
-            tap.judged = true;
-            tap.judgement = 'miss';
-            countJudgedUnit();
-            applyJudgement('miss');
-            continue;
-        }
-
         if (delta < -tapWindow) {
             break;
         }
@@ -1587,6 +1698,33 @@ function processTapJudgements(nowSec, consumedLanes) {
 
         applyJudgement(judgement, { basePoints });
     }
+
+    advanceTapJudgementStart(nowSec, tapWindow);
+}
+
+function advanceHoldJudgementStart(nowSec, tapWindow) {
+    if (!runtimeChart) return;
+    const holds = runtimeChart.holds;
+
+    while (runtimeChart.holdJudgeStartIndex < holds.length) {
+        const hold = holds[runtimeChart.holdJudgeStartIndex];
+
+        if (hold.judged) {
+            runtimeChart.holdJudgeStartIndex += 1;
+            continue;
+        }
+
+        if (hold.state === 'pending' && nowSec > hold.startTime + tapWindow) {
+            hold.judged = true;
+            hold.judgement = 'miss';
+            countJudgedUnit();
+            applyJudgement('miss');
+            runtimeChart.holdJudgeStartIndex += 1;
+            continue;
+        }
+
+        break;
+    }
 }
 
 function processHoldJudgements(nowSec) {
@@ -1595,18 +1733,16 @@ function processHoldJudgements(nowSec) {
     const { tapWindow } = getJudgementWindows();
     const holdSuccessRatio = clampNumber(GameConfig?.HOLD_SUCCESS_RATIO, 0.3, 1, 0.75);
     const holdPoints = Math.max(0, Math.round(Number(GameConfig?.SCORE_POINTS_HOLD ?? 1200)));
+    const holds = runtimeChart.holds;
 
-    for (const hold of runtimeChart.holds) {
+    advanceHoldJudgementStart(nowSec, tapWindow);
+
+    for (let i = runtimeChart.holdJudgeStartIndex; i < holds.length; i++) {
+        const hold = holds[i];
         if (hold.judged) continue;
 
         if (hold.state === 'pending') {
-            if (nowSec > hold.startTime + tapWindow) {
-                hold.judged = true;
-                hold.judgement = 'miss';
-                countJudgedUnit();
-                applyJudgement('miss');
-                continue;
-            }
+            if (hold.startTime - nowSec > tapWindow) break;
 
             if (Math.abs(nowSec - hold.startTime) <= tapWindow && touchedLanes.has(hold.lane)) {
                 hold.state = 'holding';
@@ -1651,15 +1787,21 @@ function processHoldJudgements(nowSec) {
             }
         }
     }
+
+    advanceHoldJudgementStart(nowSec, tapWindow);
 }
 
-function computeExpectedLanes(nowSec) {
-    const expected = new Set();
+function computeExpectedLanes(nowSec, targetSet = null) {
+    const expected = targetSet || new Set();
+    expected.clear();
     if (!runtimeChart) return expected;
 
     const { tapWindow } = getJudgementWindows();
+    const taps = runtimeChart.taps;
+    const holds = runtimeChart.holds;
 
-    for (const tap of runtimeChart.taps) {
+    for (let i = runtimeChart.tapJudgeStartIndex; i < taps.length; i++) {
+        const tap = taps[i];
         if (tap.judged) continue;
         const delta = nowSec - tap.time;
         if (delta < -tapWindow) {
@@ -1670,10 +1812,15 @@ function computeExpectedLanes(nowSec) {
         }
     }
 
-    for (const hold of runtimeChart.holds) {
+    for (let i = runtimeChart.holdJudgeStartIndex; i < holds.length; i++) {
+        const hold = holds[i];
         if (hold.judged) continue;
         if (hold.state === 'pending') {
-            if (Math.abs(nowSec - hold.startTime) <= tapWindow) {
+            const delta = nowSec - hold.startTime;
+            if (delta < -tapWindow) {
+                break;
+            }
+            if (Math.abs(delta) <= tapWindow) {
                 expected.add(hold.lane);
             }
             continue;
@@ -1731,12 +1878,14 @@ function processGameplayFrame(nowSec) {
     statsTrackedSec += dt;
     lastStatsUpdateTimeSec = nowSec;
 
-    const consumedLanes = new Set();
-    processTapJudgements(nowSec, consumedLanes);
+    consumedLanesScratch.clear();
+    processTapJudgements(nowSec, consumedLanesScratch);
     processHoldJudgements(nowSec);
-    expectedLanes = computeExpectedLanes(nowSec);
+    computeExpectedLanes(nowSec, expectedLanes);
     processOffTargetPenalty(nowSec);
-    updateDebugOverlay(nowSec);
+    if (debugEnabled) {
+        updateDebugOverlay(nowSec);
+    }
 }
 
 function drawArrowGlyph(ctx, x, y, laneId, size, options = {}) {
@@ -1887,10 +2036,36 @@ function drawNotes(nowSec) {
 
     const drawMinY = -noteSize * 1.6;
     const drawMaxY = height + noteSize * 1.6;
+    const minReceptorY = LANE_IDS.reduce((min, laneId) => {
+        const lanePos = lanePositions[laneId];
+        if (!lanePos) return min;
+        return Math.min(min, lanePos.y * height);
+    }, Infinity);
+    const fallbackReceptorY = height * 0.74;
+    const safeMinReceptorY = Number.isFinite(minReceptorY) ? minReceptorY : fallbackReceptorY;
+    const safeApproachDistance = Math.max(1, approachDistancePx);
+    const timeMaxVisible = nowSec + ((drawMaxY - safeMinReceptorY) / safeApproachDistance) * travelSec;
+    const holds = runtimeChart.holds;
+    const taps = runtimeChart.taps;
 
-    for (const hold of runtimeChart.holds) {
+    while (runtimeChart.holdDrawStartIndex < holds.length) {
+        const hold = holds[runtimeChart.holdDrawStartIndex];
+        if (hold.judged && hold.judgement === 'miss') {
+            runtimeChart.holdDrawStartIndex += 1;
+            continue;
+        }
+        if (hold.judged && nowSec > hold.endTime + 0.25) {
+            runtimeChart.holdDrawStartIndex += 1;
+            continue;
+        }
+        break;
+    }
+
+    for (let i = runtimeChart.holdDrawStartIndex; i < holds.length; i++) {
+        const hold = holds[i];
         if (hold.judged && hold.judgement === 'miss') continue;
         if (hold.judged && hold.judgement && nowSec > hold.endTime + 0.25) continue;
+        if (hold.startTime > timeMaxVisible) break;
 
         const lanePos = lanePositions[hold.lane];
         if (!lanePos) continue;
@@ -1901,7 +2076,7 @@ function drawNotes(nowSec) {
 
         if ((startY < drawMinY && endY < drawMinY) || (startY > drawMaxY && endY > drawMaxY)) continue;
 
-        const laneColor = getLaneMeta(hold.lane).color;
+        const laneColor = hold.color || getLaneMeta(hold.lane).color;
         playerCtx.save();
         playerCtx.globalAlpha = hold.state === 'holding' ? 0.92 : 0.74;
         playerCtx.strokeStyle = laneColor;
@@ -1920,8 +2095,19 @@ function drawNotes(nowSec) {
         });
     }
 
-    for (const tap of runtimeChart.taps) {
+    while (runtimeChart.tapDrawStartIndex < taps.length) {
+        const tap = taps[runtimeChart.tapDrawStartIndex];
+        if (tap.judged && nowSec > tap.time + 0.2) {
+            runtimeChart.tapDrawStartIndex += 1;
+            continue;
+        }
+        break;
+    }
+
+    for (let i = runtimeChart.tapDrawStartIndex; i < taps.length; i++) {
+        const tap = taps[i];
         if (tap.judged && nowSec > tap.time + 0.2) continue;
+        if (tap.time > timeMaxVisible) break;
 
         const lanePos = lanePositions[tap.lane];
         if (!lanePos) continue;
@@ -1931,7 +2117,7 @@ function drawNotes(nowSec) {
         if (y < drawMinY || y > drawMaxY) continue;
 
         let alpha = 0.95;
-        let color = getLaneMeta(tap.lane).color;
+        let color = tap.color || getLaneMeta(tap.lane).color;
         if (tap.judged) {
             alpha = tap.judgement === 'miss' ? 0.2 : 0.45;
             if (tap.judgement === 'miss') color = '#ff557f';
@@ -2007,8 +2193,24 @@ function updateDebugOverlay(nowSec) {
 
     let nextInfo = '-';
     if (runtimeChart) {
-        const nextTap = runtimeChart.taps.find((tap) => !tap.judged);
-        const nextHold = runtimeChart.holds.find((hold) => !hold.judged);
+        let nextTap = null;
+        for (let i = runtimeChart.tapJudgeStartIndex; i < runtimeChart.taps.length; i++) {
+            const tap = runtimeChart.taps[i];
+            if (!tap.judged) {
+                nextTap = tap;
+                break;
+            }
+        }
+
+        let nextHold = null;
+        for (let i = runtimeChart.holdJudgeStartIndex; i < runtimeChart.holds.length; i++) {
+            const hold = runtimeChart.holds[i];
+            if (!hold.judged) {
+                nextHold = hold;
+                break;
+            }
+        }
+
         const candidates = [];
         if (nextTap) candidates.push({ lane: nextTap.lane, time: nextTap.time, type: 'tap' });
         if (nextHold) candidates.push({ lane: nextHold.lane, time: nextHold.startTime, type: 'hold' });

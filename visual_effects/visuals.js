@@ -29,6 +29,7 @@ let effectsLayerEl = null;
 let lastInputX = null;
 let lastInputY = null;
 let lastActive = false;
+let effectsLoopRunning = true;
 
 function getEffectsLayer() {
 	if (!effectsLayerEl) {
@@ -70,6 +71,15 @@ function resizeEffectsCanvas(forcedWidth, forcedHeight) {
 
 window.stepDanceResizeEffects = resizeEffectsCanvas;
 
+function wakeEffectsLoop() {
+	if (effectsLoopRunning) return;
+	if (typeof loop !== "function") return;
+	effectsLoopRunning = true;
+	loop();
+}
+
+window.stepDanceWakeEffectsLoop = wakeEffectsLoop;
+
 function preload() {
 	theShader = new p5.Shader(this.renderer, vertShader, fragShader);
 }
@@ -91,6 +101,13 @@ function setup() {
 	
 	shaderTexture = createGraphics(width, height, WEBGL);
 	shaderTexture.noStroke();
+
+	const initialState = readEffectsState();
+	if (!initialState.enabled) {
+		clear();
+		effectsLoopRunning = false;
+		noLoop();
+	}
 }
 
 function draw() {
@@ -102,7 +119,13 @@ function draw() {
 		trail.length = 0;
 		particles.length = 0;
 		lastActive = false;
+		lastInputX = null;
+		lastInputY = null;
 		clear();
+		if (effectsLoopRunning) {
+			effectsLoopRunning = false;
+			noLoop();
+		}
 		return;
 	}
 
@@ -135,13 +158,14 @@ function draw() {
 
 		// Spawn particles.
 		if (trail.length > 1 && particles.length < maxParticles) {
-			let delta = new p5.Vector(inputX, inputY);
-			delta.sub(prevX, prevY);
+			const dx = inputX - prevX;
+			const dy = inputY - prevY;
+			const deltaMag = Math.hypot(dx, dy);
 			const spawnThreshold = 6 + (1 - strength) * 10;
-			if (delta.mag() > spawnThreshold) {
-				delta.normalize();
+			if (deltaMag > spawnThreshold) {
+				const invMag = deltaMag > 0 ? (1 / deltaMag) : 0;
 				const boost = 1 + strength * 0.6;
-				particles.push(new Particle(prevX, prevY, delta.x * boost, delta.y * boost));
+				particles.push(new Particle(prevX, prevY, dx * invMag * boost, dy * invMag * boost));
 			}
 		}
 	} else if (trail.length > 0) {
@@ -159,6 +183,15 @@ function draw() {
 		if (particles[i].vel.mag() < 0.1) {
 			particles.splice(i, 1);
 		}
+	}
+
+	if (!active && trail.length === 0 && particles.length === 0) {
+		clear();
+		if (effectsLoopRunning) {
+			effectsLoopRunning = false;
+			noLoop();
+		}
+		return;
 	}
 	
 	if (shaded) {
@@ -203,18 +236,20 @@ function windowResized() {
 }
 
 function serializeSketch() {
-	data = {"trails": [], "particles": [], "colors": []};
+	const data = {"trails": [], "particles": [], "colors": []};
+	const invWidth = width > 0 ? (1 / width) : 0;
+	const invHeight = height > 0 ? (1 / height) : 0;
 	
 	for (let i = 0; i < trail.length; i++) {
 		data.trails.push(
-			map(trail[i][0], 0, width, 0.0, 1.0),
-			map(trail[i][1], 0, height, 1.0, 0.0));
+			trail[i][0] * invWidth,
+			1 - (trail[i][1] * invHeight));
 	}
 	
 	for (let i = 0; i < particles.length; i++) {
 		data.particles.push(
-			map(particles[i].pos.x, 0, width, 0.0, 1.0), 
-			map(particles[i].pos.y, 0, height, 1.0, 0.0),
+			particles[i].pos.x * invWidth, 
+			1 - (particles[i].pos.y * invHeight),
 			particles[i].mass * particles[i].vel.mag() / 100)
 
 		let itsColor = colorScheme[particles[i].colorIndex];
